@@ -1,42 +1,21 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { matchBulkImages, type BulkImageMatch } from "@/lib/bulkImageMatch";
 import { uploadImage } from "@/lib/uploadImage";
+import { BULK_PHOTO_ACCEPT, selectBulkPhotos, uploadBulkPhotos, type BulkPhotoResult, type RejectedPhoto } from "@/lib/bulkImageImport";
 
 interface Prod {
   id: string;
   name: string;
   productCode: string | null;
-  rfidTag: string;
+  rfidTag: string | null;
 }
 
-interface Matched {
-  file: File;
-  product: Prod;
-  n: number; // order hint: 0 = cover (bare name), N = "-N"/"_N" suffix
-}
+type Matched = BulkImageMatch<File, Prod>;
 
-interface BulkResult {
-  added: number;
-  products: number;
-  failed: number;
-  errors: string[];
+interface BulkResult extends BulkPhotoResult {
   unmatched: number;
-}
-
-const UPLOAD_CONCURRENCY = 4;
-
-// Normalize a product code / filename base for matching. Real TAK product codes contain
-// spaces ("DXP 1380XM" — see Template_CSV_ERP.xlsx), but staff may save photos without
-// them ("DXP1380XM.jpg"). Strip ALL whitespace on BOTH sides so either spelling matches.
-// Dashes are KEPT because the -N / _N image-suffix matching below relies on them.
-function norm(s: string) {
-  return s.trim().toLowerCase().replace(/\s+/g, "");
-}
-
-function baseName(name: string) {
-  const leaf = name.split("/").pop()!.split("\\").pop()!;
-  return leaf.replace(/\.[^.]+$/, ""); // strip extension
 }
 
 // Pull image files out of a drop, recursing into dropped folders.
@@ -70,8 +49,13 @@ async function filesFromDrop(dt: DataTransfer): Promise<File[]> {
 export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
   const [products, setProducts] = useState<Prod[]>([]);
   const [loadingProducts, setLoadingProducts] = useState(true);
-  const [matched, setMatched] = useState<Matched[]>([]);
-  const [unmatched, setUnmatched] = useState<string[]>([]);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [rejected, setRejected] = useState<RejectedPhoto[]>([]);
+  const [catalogError, setCatalogError] = useState("");
+  const { matched, unmatched } = useMemo(
+    () => matchBulkImages(loadingProducts || catalogError ? [] : selectedFiles, products),
+    [selectedFiles, products, loadingProducts, catalogError],
+  );
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [result, setResult] = useState<BulkResult | null>(null);
@@ -80,47 +64,27 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
 
   useEffect(() => {
     fetch("/api/products?all=true")
-      .then((r) => r.json())
-      .then((d) => setProducts(d.products || []))
-      .catch(() => setError("Could not load products for matching"))
+      .then((r) => {
+        if (!r.ok) throw new Error("Catalog request failed");
+        return r.json();
+      })
+      .then((d) => {
+        if (!Array.isArray(d.products)) throw new Error("Invalid catalog response");
+        setProducts(d.products);
+      })
+      .catch(() => setCatalogError("Could not load products for matching"))
       .finally(() => setLoadingProducts(false));
   }, []);
 
-  function matchFiles(files: File[]) {
-    const byCode = new Map<string, Prod>();
-    const byTag = new Map<string, Prod>();
-    for (const p of products) {
-      if (p.productCode) byCode.set(norm(p.productCode), p);
-      byTag.set(norm(p.rfidTag), p);
-    }
-    const found: Matched[] = [];
-    const missed: string[] = [];
-    for (const file of files) {
-      const b = norm(baseName(file.name));
-      // 1) exact match -> cover candidate
-      let prod = byCode.get(b) || byTag.get(b);
-      let n = 0;
-      if (!prod) {
-        // 2) strip a trailing -N / _N suffix and match the remainder
-        const m = b.match(/^(.+)[-_](\d+)$/);
-        if (m) {
-          prod = byCode.get(m[1]) || byTag.get(m[1]);
-          n = parseInt(m[2], 10);
-        }
-      }
-      if (prod) found.push({ file, product: prod, n });
-      else missed.push(file.name);
-    }
+  function handleFiles(fileList: FileList | File[]) {
+    if (uploading || fileList.length === 0) return;
+    const selection = selectBulkPhotos(Array.from(fileList));
     setResult(null);
-    setError("");
-    setMatched(found);
-    setUnmatched(missed);
-  }
-
-  async function handleFiles(fileList: FileList | File[]) {
-    const files = Array.from(fileList).filter((f) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|gif|avif)$/i.test(f.name));
-    if (files.length === 0) { setError("No image files found"); return; }
-    matchFiles(files);
+    setError(selection.files.length ? "" : "No supported photo files found");
+    setProgress({ done: 0, total: 0 });
+    setSelectedFiles(selection.files);
+    setRejected(selection.rejected);
+    if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
   // group matched files per product, ordered (cover first)
@@ -146,47 +110,24 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
     setError("");
     setProgress({ done: 0, total });
 
-    // 1) upload every matched file -> url (bounded concurrency), preserving per-product order
-    const urlByFile = new Map<File, string>();
-    const failedUploads: string[] = [];
-    const queue = [...matched];
-    let done = 0;
-    async function worker() {
-      while (queue.length) {
-        const m = queue.shift()!;
-        try {
-          urlByFile.set(m.file, await uploadImage(m.file));
-        } catch (e) {
-          failedUploads.push(`${m.file.name}: ${e instanceof Error ? e.message : String(e)}`);
-        } finally {
-          done++;
-          setProgress({ done, total });
-        }
-      }
-    }
-    await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, total) }, worker));
-
-    // 2) send grouped urls (in order) to the bulk endpoint
-    const payloadGroups = groups
-      .map((g) => ({ productId: g.product.id, urls: g.files.map((f) => urlByFile.get(f)).filter(Boolean) as string[] }))
-      .filter((g) => g.urls.length > 0);
-
     try {
-      const res = await fetch("/api/products/bulk-images", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ groups: payloadGroups }),
-      });
-      const r = await res.json();
-      if (!res.ok) throw new Error(r.error || "Bulk attach failed");
-      setResult({
-        added: r.added,
-        products: r.products,
-        failed: r.failed + failedUploads.length,
-        errors: [...failedUploads, ...(r.errors || [])],
-        unmatched: unmatched.length,
-      });
-      onDone?.();
+      const r = await uploadBulkPhotos(
+        groups.map((group) => ({ productId: group.product.id, files: group.files })),
+        uploadImage,
+        async (payloadGroups) => {
+          const res = await fetch("/api/products/bulk-images", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ groups: payloadGroups }),
+          });
+          const body = await res.json();
+          if (!res.ok) throw new Error(body.error || "Bulk attach failed");
+          return { ...body, errors: body.errors || [] };
+        },
+        setProgress,
+      );
+      setResult({ ...r, unmatched: unmatched.length });
+      if (r.added > 0) onDone?.();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -195,8 +136,8 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
   }
 
   function reset() {
-    setMatched([]);
-    setUnmatched([]);
+    setSelectedFiles([]);
+    setRejected([]);
     setResult(null);
     setError("");
     setProgress({ done: 0, total: 0 });
@@ -204,6 +145,14 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
   }
 
   const groups = matched.length ? groupMatched() : [];
+  const rejectedFeedback = rejected.length > 0 && (
+    <div className="mb-4 p-3 rounded-xl text-left text-xs" style={{ background: "#fff7f7", color: "var(--color-danger-soft)" }}>
+      <p className="font-medium mb-1">{rejected.length} unsupported / unknown file(s)</p>
+      <div className="max-h-28 overflow-y-auto">
+        {rejected.map((file, index) => <p key={index} className="[overflow-wrap:anywhere]">{file.name}: {file.reason}</p>)}
+      </div>
+    </div>
+  );
 
   // ── Result screen ──────────────────────────────────────────────────────────
   if (result) {
@@ -218,9 +167,9 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
           </svg>
         </div>
         <h3 className="text-lg font-semibold mb-1" style={{ color: "var(--color-text)" }}>
-          {result.failed === 0 ? "Images imported!" : "Done — some files were skipped"}
+          {result.added === 0 ? "No images imported" : result.failed === 0 ? "Images imported!" : "Done — some files were skipped"}
         </h3>
-        <div className="flex justify-center gap-6 my-5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 sm:gap-6 my-5">
           <div className="text-center">
             <p className="text-2xl font-bold" style={{ color: "var(--color-success)" }}>{result.added}</p>
             <p className="text-xs" style={{ color: "var(--color-text-muted)" }}>images added</p>
@@ -240,9 +189,10 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
         </div>
         {result.errors.length > 0 && (
           <div className="text-left p-3 rounded-xl mb-4 max-h-32 overflow-y-auto" style={{ background: "#fff0f0", border: "1px solid #f5c0c0" }}>
-            {result.errors.map((e, i) => <p key={i} className="text-xs" style={{ color: "var(--color-danger-soft)" }}>{e}</p>)}
+            {result.errors.map((e, i) => <p key={i} className="text-xs [overflow-wrap:anywhere]" style={{ color: "var(--color-danger-soft)" }}>{e}</p>)}
           </div>
         )}
+        {rejectedFeedback}
         <button onClick={reset} className="px-5 py-2.5 rounded-xl text-sm font-medium" style={{ background: "var(--color-primary)", color: "var(--color-surface)" }}>
           Import more
         </button>
@@ -273,20 +223,23 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
         onDragOver={(e) => e.preventDefault()}
         onDrop={async (e) => { e.preventDefault(); handleFiles(await filesFromDrop(e.dataTransfer)); }}
       >
-        <input ref={fileInputRef} type="file" accept="image/*" multiple className="hidden"
+        <input ref={fileInputRef} type="file" accept={BULK_PHOTO_ACCEPT} disabled={uploading} multiple className="hidden"
           onChange={(e) => e.target.files && handleFiles(e.target.files)} />
         <svg className="mx-auto mb-2" width="24" height="24" fill="none" stroke="#cdc3ad" strokeWidth="2" viewBox="0 0 24 24">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
         </svg>
         <p className="text-sm" style={{ color: "var(--color-text-muted)" }}>Drag a folder of photos here, or click to select files</p>
+        <p className="text-xs mt-1" style={{ color: "var(--color-text-subtle)" }}>Supported photos: PNG, JPEG, WebP, GIF</p>
         <p className="text-xs mt-1" style={{ color: "var(--color-text-subtle)" }}>
-          {loadingProducts ? "Loading products…" : `${products.length} products available to match`}
+          {loadingProducts ? "Loading products…" : catalogError ? "Product catalog unavailable" : `${products.length} products available to match`}
         </p>
       </div>
 
-      {error && (
-        <div className="mb-4 p-3 rounded-xl text-sm" style={{ background: "#fff0f0", color: "var(--color-danger-soft)", border: "1px solid #f5c0c0" }}>{error}</div>
+      {(catalogError || error) && (
+        <div className="mb-4 p-3 rounded-xl text-sm whitespace-pre-line" style={{ background: "#fff0f0", color: "var(--color-danger-soft)", border: "1px solid #f5c0c0" }}>{catalogError || error}</div>
       )}
+
+      {rejectedFeedback}
 
       {/* Match summary */}
       {(matched.length > 0 || unmatched.length > 0) && (
@@ -319,7 +272,7 @@ export default function BulkImageImport({ onDone }: { onDone?: () => void }) {
             <details className="mt-2">
               <summary className="text-xs cursor-pointer" style={{ color: "var(--color-danger-soft)" }}>Show {unmatched.length} unmatched file(s)</summary>
               <div className="mt-1 p-2 rounded-lg max-h-28 overflow-y-auto" style={{ background: "#fff7f7" }}>
-                {unmatched.map((n) => <p key={n} className="text-xs" style={{ color: "var(--color-danger-soft)" }}>{n}</p>)}
+                {unmatched.map((n) => <p key={n} className="text-xs [overflow-wrap:anywhere]" style={{ color: "var(--color-danger-soft)" }}>{n}</p>)}
               </div>
             </details>
           )}
