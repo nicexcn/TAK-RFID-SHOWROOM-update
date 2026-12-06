@@ -30,6 +30,19 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Signed uploads not configured", fallback: true }, { status: 501 });
     }
 
+    // Browser URLs must never fall back to the internal signing endpoint.
+    let publicBase: URL;
+    try {
+      publicBase = new URL(process.env.NEXT_PUBLIC_SUPABASE_URL || "");
+      if (!["http:", "https:"].includes(publicBase.protocol) ||
+          publicBase.username || publicBase.password || publicBase.search || publicBase.hash) {
+        throw new Error("Invalid public storage URL");
+      }
+      publicBase.pathname = `${publicBase.pathname.replace(/\/+$/, "")}/`;
+    } catch {
+      return NextResponse.json({ error: "Public image storage is not configured" }, { status: 500 });
+    }
+
     const { contentType } = await req.json().catch(() => ({}));
     if (!ALLOWED_MIME.includes(contentType)) {
       return NextResponse.json({ error: "Unsupported file type. Allowed: PNG, JPG, WEBP, GIF, MP4, WEBM." }, { status: 400 });
@@ -56,7 +69,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: `Could not create upload URL: ${error?.message}` }, { status: 500 });
     }
 
-    const publicUrl = sb.storage.from(bucket).getPublicUrl(objectPath).data.publicUrl;
+    const publicUrl = new URL(
+      `storage/v1/object/public/${encodeURIComponent(bucket)}/${objectPath.split("/").map(encodeURIComponent).join("/")}`,
+      publicBase,
+    ).href;
     return NextResponse.json({ bucket, path: data.path, token: data.token, publicUrl });
   } catch (error) {
     console.error("UPLOAD SIGN ERROR:", error);
