@@ -524,17 +524,18 @@ export default function ProductsPage() {
       {showImport && (
         <>
           <div className="fixed inset-0 z-40" style={{ background: "rgba(0,0,0,0.3)" }} onClick={handleCloseImport} />
-          <div className="fixed z-50 top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-2xl rounded-2xl p-6"
-            style={{ background: "var(--color-surface)", border: "1px solid var(--color-border)", maxHeight: "90vh", overflowY: "auto" }}>
+          <div role="dialog" aria-modal="true" aria-labelledby="product-import-title"
+            className="fixed z-50 top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col w-[calc(100%-2rem)] max-w-2xl rounded-2xl p-4 sm:p-6"
+            style={{ background: "var(--color-surface)", border: "1px solid var(--color-border)", maxHeight: "90dvh", overflow: "hidden" }}>
 
             {/* Modal Header */}
-            <div className="flex items-center justify-between mb-5">
+            <div className="flex shrink-0 items-center justify-between gap-3 mb-5">
               <div>
-                <h2 className="text-lg font-semibold" style={{ color: "var(--color-text)" }}>Import Products</h2>
+                <h2 id="product-import-title" className="text-lg font-semibold" style={{ color: "var(--color-text)" }}>Import Products</h2>
                 <p className="text-xs mt-0.5" style={{ color: "var(--color-text-muted)" }}>Import product data (CSV) or bulk product images</p>
               </div>
-              <button onClick={handleCloseImport}
-                className="w-8 h-8 flex items-center justify-center rounded-lg"
+              <button onClick={handleCloseImport} aria-label="Close import"
+                className="shrink-0 w-8 h-8 flex items-center justify-center rounded-lg"
                 style={{ background: "var(--color-bg)" }}>
                 <svg width="14" height="14" fill="none" stroke="var(--color-text)" strokeWidth="2" viewBox="0 0 24 24">
                   <path d="M18 6 6 18M6 6l12 12"/>
@@ -543,7 +544,7 @@ export default function ProductsPage() {
             </div>
 
             {/* Mode toggle: product data (CSV) vs product images (bulk photo drop) */}
-            <div className="flex gap-1 p-1 rounded-xl mb-5" style={{ background: "var(--color-bg)" }}>
+            <div className="flex shrink-0 gap-1 p-1 rounded-xl mb-5" style={{ background: "var(--color-bg)" }}>
               {([["data", "Product Data"], ["images", "Product Images"]] as const).map(([m, label]) => (
                 <button key={m} onClick={() => setImportMode(m)}
                   className="flex-1 py-2 rounded-lg text-sm font-medium transition-all"
@@ -557,6 +558,7 @@ export default function ProductsPage() {
               ))}
             </div>
 
+            <div data-import-content className="min-h-0 overflow-y-auto overscroll-contain">
             {importMode === "images" ? (
               <BulkImageImport onDone={fetchProducts} />
             ) : !importResult ? (
@@ -750,6 +752,7 @@ export default function ProductsPage() {
                 </button>
               </div>
             )}
+            </div>
           </div>
         </>
       )}
